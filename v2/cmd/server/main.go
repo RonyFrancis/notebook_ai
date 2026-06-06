@@ -13,7 +13,7 @@ import (
 
 func main() {
 	// Configuration (Envs)
-	os.Setenv("GEMINI_API_KEY", "AIzaSyAjViSU8pdAJ6dZigHteTxpFUPZPHmM2F0")
+	os.Setenv("GEMINI_API_KEY", "")
 	apiKey := os.Getenv("GEMINI_API_KEY")
 	if apiKey == "" {
 		log.Fatal("GEMINI_API_KEY environment variable is required")
