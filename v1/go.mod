@@ -1,6 +1,6 @@
-module go-rag-backend
+module go-rag-backend/v1
 
-go 1.14
+go 1.22
 
 require (
 	github.com/gin-gonic/gin v1.6.3

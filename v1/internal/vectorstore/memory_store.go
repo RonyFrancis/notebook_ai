@@ -2,7 +2,7 @@ package vectorstore
 
 import (
 	"errors"
-	"go-rag-backend/pkg/models"
+	"go-rag-backend/v1/pkg/models"
 	"log"
 	"math"
 	"sort"

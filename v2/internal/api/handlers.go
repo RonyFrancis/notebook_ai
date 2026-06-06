@@ -1,17 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
 
-	"go-rag-backend/internal/chunker"
-	"go-rag-backend/internal/llm"
-	"go-rag-backend/internal/loader"
-	"go-rag-backend/internal/vectorstore"
-	"go-rag-backend/pkg/models"
+	"go-rag-backend/v2/internal/chunker"
+	"go-rag-backend/v2/internal/llm"
+	"go-rag-backend/v2/internal/loader"
+	"go-rag-backend/v2/internal/vectorstore"
+	"go-rag-backend/v2/pkg/models"
+	"os"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -20,17 +23,58 @@ import (
 // App holds the dependencies for the API.
 type App struct {
 	Chunker     *chunker.Splitter
-	Ollama      *llm.OllamaClient
+	LLM         llm.Client
 	VectorStore vectorstore.Store
+}
+
+// cleanPDFReader reads a file and strips away any junk data before the %PDF- header
+func cleanPDFReader() (io.Reader, error) {
+	data, err := os.ReadFile("C:\\Users\\hp\\Downloads\\Node.js-Design-Patterns.pdf")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+
+	// The standard PDF magic number
+	pdfHeader := []byte("%PDF-")
+
+	// Find the starting index of the header
+	idx := bytes.Index(data, pdfHeader)
+
+	if idx == -1 {
+		return nil, fmt.Errorf("not a PDF: could not find %%PDF- signature anywhere in the file")
+	}
+
+	if idx > 0 {
+		fmt.Printf("Note: Trimmed %d bytes of junk data before the PDF header.\n", idx)
+	}
+
+	// Return an io.Reader that starts exactly at the PDF header
+	return bytes.NewReader(data[idx:]), nil
 }
 
 // UploadRequest handles file uploads.
 // UploadHandler handles file uploads.
 func (a *App) UploadHandler(c *gin.Context) {
 	log.Println("Received upload request")
+	reader, err := cleanPDFReader()
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	log.Println("Clean PDF reader created successfully")
+	// 1. Read all bytes from the reader
+	bytes, err := io.ReadAll(reader)
+	if err != nil {
+		fmt.Println("Error reading:", err)
+		return
+	}
 
+	// 2. Convert the byte slice to a string
+	result := string(bytes)
+
+	fmt.Println(result)
 	// 0. Health Check
-	if err := a.Ollama.HealthCheck(); err != nil {
+	if err := a.LLM.HealthCheck(); err != nil {
 		log.Printf("Health check failed: %v", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprintf("AI Service Unavailable: %v", err)})
 		return
@@ -80,17 +124,17 @@ func (a *App) UploadHandler(c *gin.Context) {
 	}
 
 	docID := uuid.New().String()
-	
+
 	// 3. Chunk Text
 	log.Println("Chunking text...")
 	textChunks := a.Chunker.SplitText(content)
 	log.Printf("Generated %d chunks", len(textChunks))
-	
+
 	var chunks []models.Chunk
 	for i, text := range textChunks {
 		// 4. Generate Embeddings
 		log.Printf("Embedding chunk %d/%d (%d chars)...", i+1, len(textChunks), len(text))
-		embedding, err := a.Ollama.GenerateEmbedding(text)
+		embedding, err := a.LLM.GenerateEmbedding(c.Request.Context(), text)
 		if err != nil {
 			log.Printf("Failed to generate embedding for chunk %d: %v", i, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to generate embedding: %v", err)})
@@ -102,7 +146,7 @@ func (a *App) UploadHandler(c *gin.Context) {
 			DocumentID: docID,
 			Content:    text,
 			Embedding:  embedding,
-			Metadata:   models.Metadata{}, 
+			Metadata:   models.Metadata{},
 		})
 	}
 
@@ -139,18 +183,16 @@ func (a *App) QueryHandler(c *gin.Context) {
 	log.Printf("Processing query: %s", req.Query)
 
 	// 0. Health Check for AI Service
-	if err := a.Ollama.HealthCheck(); err != nil {
-		log.Printf("Ollama health check failed: %v", err)
+	if err := a.LLM.HealthCheck(); err != nil {
+		log.Printf("LLM health check failed: %v", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "AI Service is currently unavailable"})
 		return
 	}
 
-	// 1. Embed Query
-	log.Println("Embedding query...")
-	embedding, err := a.Ollama.GenerateEmbedding(req.Query)
+	embedding, err := a.LLM.GenerateEmbedding(c.Request.Context(), req.Query)
 	if err != nil {
-		log.Printf("Failed to embed query: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to vectorize your query"})
+		log.Printf("CRITICAL: Failed to embed query: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to vectorize your query: %v", err)})
 		return
 	}
 	log.Printf("Query vectorized. Dimension: %d", len(embedding))
@@ -179,13 +221,13 @@ func (a *App) QueryHandler(c *gin.Context) {
 	}
 
 	// 4. Generate Answer
-	log.Println("Sending request to LLM (llama3)...")
+	log.Println("Sending request to LLM...")
 	prompt := fmt.Sprintf("Answer the question based strictly on the following context. If the answer isn't in the context, say you don't know.\n\nContext:\n%s\n\nQuestion: %s", context, req.Query)
-	
-	answer, err := a.Ollama.GenerateCompletion(prompt)
+
+	answer, err := a.LLM.GenerateCompletion(c.Request.Context(), prompt)
 	if err != nil {
-		log.Printf("LLM generation failed: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate answer from the AI model"})
+		log.Printf("CRITICAL: LLM generation failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Failed to generate answer from the AI model: %v", err)})
 		return
 	}
 	log.Println("LLM response received successfully")
@@ -199,12 +241,21 @@ func (a *App) QueryHandler(c *gin.Context) {
 // SetupRouter initializes the Gin router.
 func SetupRouter(app *App) *gin.Engine {
 	r := gin.Default()
-	
-    // CORS middleware (simplified)
-    r.Use(func(c *gin.Context) {
-        c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
-        c.Next()
-    })
+
+	// Robust CORS middleware
+	r.Use(func(c *gin.Context) {
+		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE")
+
+		if c.Request.Method == "OPTIONS" {
+			c.AbortWithStatus(204)
+			return
+		}
+
+		c.Next()
+	})
 
 	r.POST("/upload", app.UploadHandler)
 	r.POST("/query", app.QueryHandler)
